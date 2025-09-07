@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>BlazePose — Webcam + Skeleton + Smoothing</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      align-items: center;
+      justify-content: flex-start;
+      min-height: 100vh;
+      background: #08143d;
+      color: #9ffd4d;
+      padding: 18px;
+    }
+    h1 { margin: 0; font-size: 18px; }
+    #container { position: relative; width: 640px; max-width: 100%; }
+    video, canvas {
+      display: block;
+      width: 100%;
+      height: auto;
+      border-radius: 8px;
+      background: #000;
+    }
+    canvas { position: absolute; top: 0; left: 0; pointer-events: none; }
+
+    #controls {
+      display:flex;
+      gap: 12px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    label { font-size: 13px; color: #cfe6ff; }
+    select, input[type="range"] {
+      padding: 6px;
+      border-radius: 6px;
+      border: 1px solid #234;
+      background: #081022;
+      color: #e6eef8;
+    }
+    .stat { font-size: 13px; color: #9fbdf0; margin-left: 8px; }
+    .small { font-size: 12px; color: #b8d4ff; }
+    footer { margin-top: 6px; font-size: 12px; color: #8faee8; }
+  </style>
+</head>
+<body>
+  <h1>BlazePose — Live pose (skeleton + smoothing)</h1>
+
+  <div id="controls">
+    <label>Model:
+      <select id="modelSelect">
+        <option value="lite">lite (fast)</option>
+        <option value="full" selected>full (balanced)</option>
+        <option value="heavy">heavy (most accurate, slow)</option>
+      </select>
+    </label>
+
+    <label>FPS (estimate): <input id="fpsRange" type="range" min="2" max="30" value="10" /> <span id="fpsVal" class="stat">10</span></label>
+
+    <label>Smoothing: <input id="smoothRange" type="range" min="0" max="0.98" step="0.02" value="0.7" /> <span id="smoothVal" class="stat">0.70</span></label>
+
+    <label><input id="flipCheckbox" type="checkbox" /> Mirror (flip horizontally)</label>
+
+    <button id="restartBtn">Restart</button>
+
+    <div class="stat" id="info">status: initializing…</div>
+  </div>
+
+  <div id="container" style="margin-top:12px;">
+    <video id="video" width="640" height="480" autoplay playsinline muted></video>
+    <canvas id="canvas" width="640" height="480"></canvas>
+  </div>
+
+    <div style="margin-top:12px; text-align:center;">
+        <button id="resetBtn">Reset Counter</button>
+        <div id="repCounter" style="margin-top:8px; font-size:20px; color:#0f0;">
+            Reps: 0
+        </div>
+    </div>
+
+  <footer class="small">Note: open via <strong>localhost</strong> (webcam permission usually blocked from file://). Use e.g. <code>python -m http.server</code> or <code>npx serve</code>.</footer>
+
+  <!-- TFJS core -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.10.0/dist/tf.min.js"></script>
+  <!-- Pose Detection -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/pose-detection"></script>
+
+  <script>
+  (async () => {
+    const VIDEO_W = 640, VIDEO_H = 480;
+
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+
+    const modelSelect = document.getElementById('modelSelect');
+    const fpsRange = document.getElementById('fpsRange');
+    const fpsVal = document.getElementById('fpsVal');
+    const smoothRange = document.getElementById('smoothRange');
+    const smoothVal = document.getElementById('smoothVal');
+    const flipCheckbox = document.getElementById('flipCheckbox');
+    const restartBtn = document.getElementById('restartBtn');
+    const info = document.getElementById('info');
+
+    // Keypoint connections for BlazePose (33 keypoints). This matches TF demo wiring.
+    const POSE_CONNECTIONS = [
+      [0,1],[1,2],[2,3],[3,7],
+      [0,4],[4,5],[5,6],[6,8],
+      [9,10],
+      [11,12],[11,13],[13,15],[12,14],[14,16],
+      [15,17],[16,18],[15,19],[16,20],
+      [17,19],[18,20],[19,21],[20,22],
+      [11,23],[12,24],[23,24],
+      [23,25],[24,26],[25,27],[26,28],
+      [27,29],[28,30],[29,31],[30,32]
+    ];
+
+    // state
+    let detector = null;
+    let rafId = null;
+    let lastDetectTime = 0;
+    let prevSmoothedPoses = null;
+    let isRunning = false;
+
+    //counter
+        // ---- Bicep Curl State ----
+    let repCount = 0;
+    let phase = "down"; // current phase: "up" or "down"
+
+
+    // helpers for UI
+    fpsRange.addEventListener('input', () => fpsVal.textContent = fpsRange.value);
+    smoothRange.addEventListener('input', () => smoothVal.textContent = parseFloat(smoothRange.value).toFixed(2));
+    restartBtn.addEventListener('click', () => start());
+
+    // set sizes
+    canvas.width = VIDEO_W;
+    canvas.height = VIDEO_H;
+    video.width = VIDEO_W;
+    video.height = VIDEO_H;
+
+    async function initCamera() {
+      info.textContent = 'status: requesting camera…';
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { width: VIDEO_W, height: VIDEO_H, facingMode: "user" },
+          audio: false
+        });
+        video.srcObject = stream;
+        await new Promise(resolve => video.onloadedmetadata = resolve);
+        video.play();
+        info.textContent = 'status: camera ready';
+      } catch (err) {
+        info.textContent = 'error: camera permission denied or not available';
+        throw err;
+      }
+    }
+
+    async function createDetector(modelType) {
+      info.textContent = 'status: loading model (' + modelType + ')…';
+      // prefer WebGL
+      try {
+        await tf.setBackend('webgl');
+        await tf.ready();
+      } catch (e) {
+        console.warn('tf.setBackend webgl failed, continuing with default', e);
+      }
+
+      const config = { runtime: 'tfjs', modelType: modelType }; // 'lite'|'full'|'heavy'
+      const d = await poseDetection.createDetector(poseDetection.SupportedModels.BlazePose, config);
+      info.textContent = 'status: model loaded (' + modelType + ')';
+      return d;
+    }
+
+    function smoothPoses(newPoses, prevPoses, alpha) {
+      // alpha ranges 0..1 where closer to 1 = trust new more (less smoothing)
+      if (!newPoses) return prevPoses;
+      if (!prevPoses) {
+        // clone newPoses
+        return newPoses.map(p => ({
+          keypoints: p.keypoints.map(k => ({ ...k }))
+        }));
+      }
+      const out = [];
+      for (let i = 0; i < newPoses.length; i++) {
+        const np = newPoses[i];
+        const pp = prevPoses[i] || { keypoints: [] };
+        const smoothedKeypoints = np.keypoints.map((k, idx) => {
+          const prevK = pp.keypoints[idx] || {};
+          const px = (prevK.x !== undefined) ? prevK.x : k.x;
+          const py = (prevK.y !== undefined) ? prevK.y : k.y;
+          const pscore = (prevK.score !== undefined) ? prevK.score : (k.score || 1);
+          return {
+            ...k,
+            x: alpha * k.x + (1 - alpha) * px,
+            y: alpha * k.y + (1 - alpha) * py,
+            score: alpha * (k.score || 1) + (1 - alpha) * pscore
+          };
+        });
+        out.push({ keypoints: smoothedKeypoints, score: np.score });
+      }
+      return out;
+    }
+
+
+    //angle calculation helper
+    function angleBetween(p1, p2, p3) {
+      // angle at p2 formed by p1-p2-p3
+      const v1 = { x: p1.x - p2.x, y: p1.y - p2.y };
+      const v2 = { x: p3.x - p2.x, y: p3.y - p2.y };
+      const dot = v1.x * v2.x + v1.y * v2.y;
+      const mag1 = Math.hypot(v1.x, v1.y);
+      const mag2 = Math.hypot(v2.x, v2.y);
+      const cos = dot / (mag1 * mag2);
+      return Math.acos(Math.min(Math.max(cos, -1), 1)) * (180 / Math.PI);
+    }
+
+    function drawResults(poses, flipHorizontal = false) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      // optionally mirror canvas if user requested flip
+      ctx.save();
+      if (flipHorizontal) {
+        ctx.translate(canvas.width, 0);
+        ctx.scale(-1, 1);
+      }
+
+      // Skeleton lines
+      ctx.lineWidth = Math.max(2, Math.round(canvas.width / 320));
+      ctx.strokeStyle = 'rgba(0,255,170,0.9)';
+      ctx.fillStyle = 'rgba(255,80,120,0.9)';
+
+      if (!poses || poses.length === 0) {
+        // ---- Bicep Curl Tracking (Right Arm) ----
+        const shoulder = kps[12]; // right shoulder
+        const elbow = kps[14];    // right elbow
+        const wrist = kps[16];    // right wrist
+
+        if (shoulder && elbow && wrist &&
+            shoulder.score > 0.5 && elbow.score > 0.5 && wrist.score > 0.5) {
+            const angle = angleBetween(shoulder, elbow, wrist);
+
+            // Rep detection
+            if (angle > 150) {
+            if (phase === "up") {
+                repCount++;
+                document.getElementById("repCounter").innerText = "Reps: " + repCount;
+            }
+            phase = "down";
+            }
+            if (angle < 60 && phase === "down") {
+            phase = "up";
+            }
+
+            // Draw angle text near elbow
+            ctx.fillStyle = "yellow";
+            ctx.font = "16px Arial";
+            ctx.fillText(Math.round(angle) + "°", elbow.x + 10, elbow.y - 10);
+        }
+
+        ctx.restore();
+        return;
+      }
+
+      const pose = poses[0]; // single-person expected
+      const kps = pose.keypoints;
+
+      // draw connections
+      for (const pair of POSE_CONNECTIONS) {
+        const a = kps[pair[0]];
+        const b = kps[pair[1]];
+        if (!a || !b) continue;
+        const minScore = 0.35;
+        if ((a.score || 0) > minScore && (b.score || 0) > minScore) {
+          ctx.beginPath();
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+          ctx.stroke();
+        }
+      }
+
+      // draw keypoints
+      for (const kp of kps) {
+        if (!kp) continue;
+        if ((kp.score || 0) > 0.35) {
+          ctx.beginPath();
+          ctx.arc(kp.x, kp.y, 4 + canvas.width/320, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+
+    async function stop() {
+      isRunning = false;
+      if (rafId) cancelAnimationFrame(rafId);
+      if (detector) {
+        try { detector.dispose(); } catch(e) { /* ignore */ }
+        detector = null;
+      }
+      // stop camera tracks
+      if (video && video.srcObject) {
+        video.srcObject.getTracks().forEach(t => t.stop());
+        video.srcObject = null;
+      }
+    }
+
+    async function start() {
+      // stop previous first
+      await stop();
+      prevSmoothedPoses = null;
+
+      const modelType = modelSelect.value;
+      const fpsTarget = Number(fpsRange.value); // intended estimate
+      const detectInterval = Math.max(2, Math.round(1000 / fpsTarget)); // ms
+      const smoothingAlpha = Number(smoothRange.value); // 0..0.98 (higher = less smoothing)
+      const flip = flipCheckbox.checked;
+
+      info.textContent = `status: starting (model=${modelType}, targetFPS=${fpsTarget}, smoothing=${smoothingAlpha.toFixed(2)})`;
+      try {
+        await initCamera();
+      } catch (e) {
+        console.error('camera init failed', e);
+        return;
+      }
+
+      try {
+        detector = await createDetector(modelType);
+      } catch (e) {
+        console.error('detector create failed', e);
+        info.textContent = 'error: failed to load model';
+        return;
+      }
+
+      isRunning = true;
+      lastDetectTime = 0;
+
+      async function loop() {
+        if (!isRunning) return;
+        const now = performance.now();
+        // run detection only every detectInterval ms
+        if (!lastDetectTime || (now - lastDetectTime) >= detectInterval) {
+          try {
+            const poses = await detector.estimatePoses(video, { flipHorizontal: false });
+            prevSmoothedPoses = smoothPoses(poses, prevSmoothedPoses, smoothingAlpha);
+          } catch (e) {
+            console.warn('estimatePoses error', e);
+          }
+          lastDetectTime = now;
+        }
+
+        // draw latest smoothed poses
+        drawResults(prevSmoothedPoses, flip);
+
+        rafId = requestAnimationFrame(loop);
+      }
+      loop();
+    }
+
+    // start automatically
+    start();
+
+     // clean up when page unloads
+    window.addEventListener('beforeunload', stop);
+
+    // ---- Reset Button ----
+    document.getElementById("resetBtn").addEventListener("click", () => {
+      repCount = 0;
+      document.getElementById("repCounter").innerText = "Reps: 0";
+    });
+  })();
+  </script>
+
+  
+</body>
+</html>
